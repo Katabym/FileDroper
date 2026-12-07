@@ -443,13 +443,68 @@ def read_result_count(window):
         return None
 
 
-def set_save_dir(window, path: str) -> bool:
-    ok = False
+def _patch_existing_directory(path: str):
+    """
+    Временно подменяет стандартный диалог выбора папки так, чтобы он сразу
+    возвращал нужный путь (без окна). Возвращает (оригинал, флажок) или None.
+    """
+    dialog = getattr(QtWidgets, 'QFileDialog', None)
+    if dialog is None:
+        return None
+    original = getattr(dialog, 'getExistingDirectory', None)
+    if original is None:
+        return None
+
+    used = {'called': False}
+
+    def fake(*args, **kwargs):
+        used['called'] = True
+        return path
+
+    try:
+        dialog.getExistingDirectory = staticmethod(fake)
+    except Exception:
+        return None
+    return original, used
+
+
+def _restore_existing_directory(original):
+    try:
+        QtWidgets.QFileDialog.getExistingDirectory = original
+    except Exception:
+        pass
+
+
+def set_save_dir(window, path: str, log=None) -> bool:
+    """
+    Указывает папку сохранения так же, как это делает пользователь руками:
+    вызывает родной обработчик кнопки «выбрать», подменив диалог.
+
+    Затем дополнительно пишет значение в save_dir и в подпись, а результат
+    проверяет и пишет в лог — чтобы было видно, куда реально уйдёт выгрузка.
+    """
+    dialog_ok = False
+    patched = _patch_existing_directory(path)
+    if patched is not None:
+        original, used = patched
+        handler = _attr(window, 'open_search_dir_dialog')
+        try:
+            if handler is not None:
+                handler()
+                dialog_ok = used['called']
+        except Exception as exc:
+            if log:
+                log(f'  диалог выбора папки: {type(exc).__name__}: {exc}')
+        finally:
+            _restore_existing_directory(original)
+
+    ok = dialog_ok
     try:
         window.save_dir = path
         ok = True
-    except Exception:
-        pass
+    except Exception as exc:
+        if log:
+            log(f'  запись save_dir не удалась: {type(exc).__name__}: {exc}')
 
     label = _attr(window, SAVE_DIR_LABEL)
     if label is not None:
@@ -463,6 +518,24 @@ def set_save_dir(window, path: str) -> bool:
         window.update_status_start_button()
     except Exception:
         pass
+
+    actual = _attr(window, 'save_dir')
+    label_text = ''
+    if label is not None:
+        try:
+            label_text = label.text()
+        except Exception:
+            pass
+
+    if log:
+        log(f'  папка сохранения: {path}')
+        log(f'  проверка: save_dir={actual!r}, подпись={label_text!r}, '
+            f'диалог={"ок" if dialog_ok else "нет"}')
+
+    if isinstance(actual, str) and actual and actual != path:
+        if log:
+            log('  ВНИМАНИЕ: save_dir не совпал с нужной папкой')
+        return False
     return ok
 
 
@@ -509,6 +582,17 @@ def progress_value(window) -> int:
         return int(bar.value())
     except Exception:
         return 0
+
+
+def count_files(path: str) -> int:
+    """Сколько файлов лежит в папке (рекурсивно). -1 — не удалось посчитать."""
+    total = 0
+    try:
+        for _root, _dirs, files in os.walk(path):
+            total += len(files)
+    except Exception:
+        return -1
+    return total
 
 
 def close_stray_dialogs():
@@ -875,8 +959,8 @@ class AutoExportRunner(QtCore.QObject):
             self._enter('PREPARE')
             return
 
-        if not set_save_dir(self.window, self.folder):
-            self.log('  не удалось указать папку сохранения')
+        if not set_save_dir(self.window, self.folder, log=self.log):
+            self.log('  не удалось указать папку сохранения — пропускаю название')
             self._record('ошибка папки', self.count, self.phrase)
             self._enter('NEXT')
             return
@@ -936,8 +1020,14 @@ class AutoExportRunner(QtCore.QObject):
             return
 
         if self.busy_seen:
-            self.log(f'  готово (прогресс {progress_value(self.window)}%)')
-            self._record('выгружено', self.count, self.phrase)
+            files = count_files(self.folder)
+            self.log(f'  готово (прогресс {progress_value(self.window)}%), '
+                     f'файлов в папке: {files}')
+            if files == 0:
+                self.log('  ВНИМАНИЕ: папка пуста — похоже, сохранение ушло в другую папку')
+                self._record('выгружено, но папка пуста', self.count, self.phrase)
+            else:
+                self._record('выгружено', self.count, self.phrase)
             self._enter('NEXT')
             return
 
@@ -956,7 +1046,7 @@ class AutoExportRunner(QtCore.QObject):
 
         self._stop_worker()
         self._write_report()
-        ok = sum(1 for r in self.results if r['status'] == 'выгружено')
+        ok = sum(1 for r in self.results if r['status'].startswith('выгружено'))
         skip = sum(1 for r in self.results if r['status'].startswith('пропуск'))
         err = len(self.results) - ok - skip
         self.log('=' * 60)
