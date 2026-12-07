@@ -1,0 +1,9 @@
+[2026-12-07 12:35:52] DEBUG [mode.should_fake_success:553] 'WAKEPY_FAKE_SUCCESS' not set.
+[2026-12-07 12:35:52] DEBUG [sberdocs_worker.run:283] get_count_result, result: 25000, param: {'objectType': 'DOCUMENT'}
+[2026-12-07 12:35:52] INFO [prestart_form.validate_finish:80] validate finish
+[2026-12-07 12:35:52] DEBUG [windows._call_set_thread_execution_state:137] Calling SetThreadExecutionState with flags: 2147483651 (2147483651)
+[2026-12-07 12:35:52] DEBUG [windows._check_thread_response:80] The previous flags were 2147483648 (2147483648)
+[2026-12-07 12:35:52] DEBUG [caffeine_worker.run:28] run wakepy, mode: SetThreadExecutionState
+[2026-12-07 12:41:49] DEBUG [sberdocs_worker.run:283] get_count_result, result: 46, param: {'objectType': 'DOCUMENT', 'summary': 'Доку'}
+[2026-12-07 12:41:50] DEBUG [sberdocs_worker.run:283] get_count_result, result: 12563, param: {'objectType': 'DOCUMENT', 'summary': 'Документ'}
+[2026-12-07 12:42:37] DEBUG [sberdocs_worker.run:283] get_count_result, result: 314, param: {'objectType': 'DOCUMENT', 'summary': 'Документ', 'text': 'Другой'}
