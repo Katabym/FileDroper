@@ -1,9 +1,1109 @@
-[2026-12-07 12:35:52] DEBUG [mode.should_fake_success:553] 'WAKEPY_FAKE_SUCCESS' not set.
-[2026-12-07 12:35:52] DEBUG [sberdocs_worker.run:283] get_count_result, result: 25000, param: {'objectType': 'DOCUMENT'}
-[2026-12-07 12:35:52] INFO [prestart_form.validate_finish:80] validate finish
-[2026-12-07 12:35:52] DEBUG [windows._call_set_thread_execution_state:137] Calling SetThreadExecutionState with flags: 2147483651 (2147483651)
-[2026-12-07 12:35:52] DEBUG [windows._check_thread_response:80] The previous flags were 2147483648 (2147483648)
-[2026-12-07 12:35:52] DEBUG [caffeine_worker.run:28] run wakepy, mode: SetThreadExecutionState
-[2026-12-07 12:41:49] DEBUG [sberdocs_worker.run:283] get_count_result, result: 46, param: {'objectType': 'DOCUMENT', 'summary': 'Доку'}
-[2026-12-07 12:41:50] DEBUG [sberdocs_worker.run:283] get_count_result, result: 12563, param: {'objectType': 'DOCUMENT', 'summary': 'Документ'}
-[2026-12-07 12:42:37] DEBUG [sberdocs_worker.run:283] get_count_result, result: 314, param: {'objectType': 'DOCUMENT', 'summary': 'Документ', 'text': 'Другой'}
+# -*- coding: utf-8 -*-
+"""
+sberdocs_auto_export.py  (v2)
+=============================
+
+Пакетная выгрузка документов SberDocs по списку ключевых слов из Excel.
+
+Что нового в v2
+---------------
+1. Число результатов берётся напрямую у клиента: SberDocs().get_count_result(
+   {'objectType': 'DOCUMENT', 'summary': '<фраза>'}). Это тот же вызов, который
+   приложение пишет в свой лог («get_count_result, result: ..., param: ...»),
+   поэтому не нужно ждать, пока обновится надпись «Результаты поиска».
+   Подсчёт идёт в отдельном потоке и не подвешивает окно.
+2. Поиск фильтра «Краткое содержание» больше не зависит от имени контейнера:
+   перебираем все виджеты приложения и ищем по filter_name / sys_name='summary'.
+3. Фильтр добавляется той же кнопкой «Добавить», что и руками, несколькими
+   способами по очереди. Если за минуту не вышло — скрипт пишет в лог просьбу
+   добавить фильтр вручную и ждёт до 10 минут, не падая.
+4. Перед нажатием ▶ ждём, пока кнопка станет активной (приложение включает её
+   после пересчёта).
+
+Логика отбора (как в задаче)
+----------------------------
+    результатов 1..199  -> грузим в папку этого названия
+    результатов 200+    -> пропуск, в отчёт
+    результатов 0       -> отбрасываем первое слово и повторяем,
+                           пока не станет != 0; если дошло до одного слова
+                           и снова 0 или 200+ -> пропуск, в отчёт
+
+Запуск
+------
+    env312\\Scripts\\python.exe sberdocs_auto_export.py \
+        --xlsx "C:\\путь\\список.xlsx" --root "C:\\Выгрузка"
+
+    сначала полезно:  ... --dry-run --limit 3
+
+Файл держите ВНЕ папки src: src/code_hash.py считает MD5 всех .py/.pyd внутри
+src, а .pyd-часть приложения эту сумму проверяет.
+
+Требования: интерпретатор приложения (env312), т.к. используется PyQt5.
+"""
+
+import argparse
+import csv
+import os
+import re
+import sys
+import time
+import traceback
+from os.path import abspath, basename, dirname, exists, join, splitext
+
+# --- как в остальных run_point-скриптах проекта -----------------------------
+PROJECT_DIR = abspath(dirname(__file__))
+if PROJECT_DIR not in sys.path:
+    sys.path.insert(0, PROJECT_DIR)
+os.chdir(PROJECT_DIR)
+
+from PyQt5 import QtCore, QtWidgets  # noqa: E402
+
+# ============================ НАСТРОЙКИ =====================================
+
+FILTER_NAME = 'Краткое содержание'   # подпись фильтра в выпадающем списке
+FILTER_SYS_NAME = 'summary'          # ключ фильтра в параметрах поиска
+OBJECT_TYPE = 'DOCUMENT'             # objectType для документов
+
+MAX_ACCEPTABLE = 199                 # 200 и более -> пропускаем
+
+COUNT_TIMEOUT_S = 60                 # ожидание ответа счётчика
+COUNT_POLL_MS = 200                  # шаг опроса интерфейса (запасной режим)
+COUNT_SETTLE_TICKS = 4               # сколько одинаковых подряд = «успокоилось»
+COUNT_SETTLE_UNCHANGED_TICKS = 15    # то же, если число не изменилось вовсе
+
+ADD_RETRY_S = 2.0                    # пауза между попытками добавить фильтр
+FILTER_AUTO_S = 60                   # сколько пробуем добавить сами
+FILTER_MANUAL_S = 600                # сколько ждём, пока добавят вручную
+
+READY_TIMEOUT_S = 30                 # ожидание активности кнопки ▶
+START_DETECT_S = 20                  # сколько ждём, что обработка началась
+DOWNLOAD_TIMEOUT_S = 3 * 60 * 60     # предохранитель на одну папку
+
+SAVE_FILE_CHECKBOX = 'checkBox_saveFile'
+RESULT_LABEL = 'label_result_count'
+SAVE_DIR_LABEL = 'lineEditSaveDirManual'
+START_BUTTON = 'buttonStartProcess'
+STOP_BUTTON = 'buttonStopProcess'
+PROGRESS_BAR = 'progressBar'
+ADD_BUTTON = 'pushButton_addFilter'
+FILTER_COMBO = 'comboBox_filterList'
+
+_BAD_CHARS = r'[<>:"/\\|?*\x00-\x1f]'
+_RESERVED = {
+    'CON', 'PRN', 'AUX', 'NUL',
+    *(f'COM{i}' for i in range(1, 10)),
+    *(f'LPT{i}' for i in range(1, 10)),
+}
+
+
+# ============================ УТИЛИТЫ =======================================
+
+def sanitize_folder_name(name: str, fallback: str = 'Без названия') -> str:
+    """Приводит название из таблицы к допустимому имени папки в Windows."""
+    original = (name or '').strip()
+    clean = original.replace('\u00a0', ' ').replace('\u2009', ' ')
+    clean = re.sub(r'\s+', ' ', clean)
+    clean = re.sub(_BAD_CHARS, '_', clean)
+    clean = clean.rstrip(' .')
+    if not clean:
+        clean = fallback
+    if clean.upper() in _RESERVED:
+        clean += '_'
+    return clean[:150]
+
+
+def allocate_folder(root: str, name: str, used: set) -> str:
+    """Уникальный путь внутри root (дубли после чистки разводим _2, _3)."""
+    base = sanitize_folder_name(name)
+    candidate = base
+    n = 2
+    while candidate.lower() in used:
+        candidate = f'{base}_{n}'
+        n += 1
+    used.add(candidate.lower())
+    return join(root, candidate)
+
+
+def read_keywords(path: str, has_header: bool = False) -> list:
+    """Читает первый столбец таблицы: без пустых, без повторов."""
+    ext = splitext(path)[1].lower()
+    values = []
+
+    if ext == '.xlsx':
+        try:
+            from openpyxl import load_workbook
+        except ImportError:
+            load_workbook = None
+
+        if load_workbook is not None:
+            wb = load_workbook(path, read_only=True, data_only=True)
+            try:
+                ws = wb.active
+                for row in ws.iter_rows(min_col=1, max_col=1, values_only=True):
+                    values.append(row[0] if row else None)
+            finally:
+                wb.close()
+        else:
+            import pandas as pd
+            df = pd.read_excel(path, header=None, dtype=str)
+            values = df.iloc[:, 0].tolist()
+    elif ext == '.xls':
+        import pandas as pd
+        df = pd.read_excel(path, header=None, dtype=str)
+        values = df.iloc[:, 0].tolist()
+    else:
+        raise ValueError(f'Неизвестное расширение файла: {ext}')
+
+    result, seen = [], set()
+    for idx, value in enumerate(values):
+        if value is None:
+            continue
+        text = str(value).strip()
+        if not text:
+            continue
+        if idx == 0:
+            low = text.lower()
+            if has_header:
+                continue
+            if low in {'наименование', 'название', 'ключевое слово', 'ключевые слова',
+                       'name', 'title', 'keyword', 'keywords', 'поиск'}:
+                continue
+        key = text.lower()
+        if key in seen:
+            continue
+        seen.add(key)
+        result.append(text)
+    return result
+
+
+def parse_count(text):
+    """Число из подписи «Результаты поиска (__)»; «более 25000» -> 25001."""
+    if not text:
+        return None
+    plain = re.sub(r'<[^>]+>', ' ', str(text))
+    plain = plain.replace('\u00a0', ' ').replace('&nbsp;', ' ').strip()
+
+    if re.search(r'более', plain, re.IGNORECASE):
+        m = re.search(r'\d[\d\s]*', plain)
+        if not m:
+            return 25001
+        return max(int(re.sub(r'\s', '', m.group(0))) + 1, 25001)
+
+    chunks = re.findall(r'\d[\d\s]*\d|\d', plain)
+    if not chunks:
+        return None
+    try:
+        return int(re.sub(r'\s', '', chunks[-1]))
+    except ValueError:
+        return None
+
+
+# ====================== СЧЁТ ЧЕРЕЗ API ПРИЛОЖЕНИЯ ===========================
+
+def resolve_object_type() -> str:
+    try:
+        from src.secure_source.sberdocs import ObjectMode
+        value = getattr(ObjectMode, 'DOCUMENT', None)
+        if isinstance(value, str):
+            return value
+    except Exception:
+        pass
+    return OBJECT_TYPE
+
+
+def count_param(phrase: str) -> dict:
+    return {'objectType': resolve_object_type(), 'summary': phrase}
+
+
+def _coerce_count(value):
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        return value
+    if isinstance(value, float):
+        return int(value)
+    if isinstance(value, str):
+        return parse_count(value)
+    if isinstance(value, dict):
+        for key in ('count', 'total', 'result', 'value'):
+            if key in value:
+                return _coerce_count(value[key])
+    return None
+
+
+def _call_get_count(client, param):
+    """Зовёт get_count_result, подбирая подпись метода."""
+    method = getattr(client, 'get_count_result', None)
+    if method is None:
+        raise AttributeError('у клиента нет метода get_count_result')
+
+    attempts = (
+        ((param,), {}),
+        ((), {'param': param}),
+        ((), {'search_param': param}),
+        ((), dict(param)),
+    )
+    last = None
+    for args, kwargs in attempts:
+        try:
+            return method(*args, **kwargs)
+        except TypeError as exc:
+            last = exc
+            continue
+    raise last if last else RuntimeError('не удалось вызвать get_count_result')
+
+
+class CountWorker(QtCore.QThread):
+    """Считает результаты в фоне, чтобы не подвешивать окно."""
+
+    done = QtCore.pyqtSignal(int)
+    failed = QtCore.pyqtSignal(str)
+
+    def __init__(self, param, parent=None):
+        super().__init__(parent)
+        self.param = param
+
+    def run(self):
+        try:
+            from src.secure_source.sberdocs import SberDocs
+            value = _call_get_count(SberDocs(), self.param)
+            number = _coerce_count(value)
+            if number is None:
+                raise ValueError(f'неожиданный ответ: {value!r}')
+            self.done.emit(number)
+        except Exception as exc:
+            self.failed.emit(f'{type(exc).__name__}: {exc}')
+
+
+# ===================== ДОСТУП К ИНТЕРФЕЙСУ ПРИЛОЖЕНИЯ =======================
+
+def _attr(obj, name, default=None):
+    try:
+        return getattr(obj, name, default)
+    except Exception:
+        return default
+
+
+def _all_widgets():
+    try:
+        return list(QtWidgets.QApplication.allWidgets())
+    except Exception:
+        return []
+
+
+def find_main_window():
+    for widget in _all_widgets():
+        if all(hasattr(widget, name) for name in
+               (RESULT_LABEL, START_BUTTON, SAVE_DIR_LABEL)):
+            return widget
+    return None
+
+
+def _is_summary_filter(widget) -> bool:
+    if _attr(widget, 'sys_name') == FILTER_SYS_NAME:
+        return True
+    name = _attr(widget, 'filter_name')
+    if isinstance(name, str):
+        low = name.strip().lower()
+        if low == FILTER_NAME.lower():
+            return True
+        if 'кратк' in low and 'содерж' in low:
+            return True
+    return False
+
+
+def find_summary_filter(window=None):
+    """
+    Ищет плашку фильтра среди всех виджетов приложения.
+    Не зависит от того, как называются контейнер и layout внутри окна.
+    """
+    for widget in _all_widgets():
+        if _is_summary_filter(widget):
+            return widget
+
+    if window is None:
+        return None
+
+    container = _attr(window, 'filter_container')
+    if container is not None and hasattr(container, 'findChildren'):
+        try:
+            for widget in container.findChildren(QtWidgets.QWidget):
+                if _is_summary_filter(widget):
+                    return widget
+        except Exception:
+            pass
+
+    layout = _attr(window, 'layout_widget')
+    if layout is not None:
+        try:
+            for i in range(layout.count()):
+                item = layout.itemAt(i)
+                widget = item.widget() if item is not None else None
+                if widget is not None and _is_summary_filter(widget):
+                    return widget
+        except Exception:
+            pass
+    return None
+
+
+def select_filter_in_combo(window) -> bool:
+    combo = _attr(window, FILTER_COMBO)
+    if combo is None:
+        return False
+    try:
+        index = combo.findText(FILTER_NAME)
+        if index >= 0:
+            combo.setCurrentIndex(index)
+            return True
+    except Exception:
+        pass
+    return False
+
+
+ADD_STRATEGIES = ('button', 'handler', 'factory', 'combo+button', 'combo+handler')
+
+
+def add_summary_filter_once(window, index: int) -> str:
+    """Одна попытка добавить фильтр одним из способов. Возвращает описание."""
+    strategy = ADD_STRATEGIES[index % len(ADD_STRATEGIES)]
+    select_filter_in_combo(window)
+
+    button = _attr(window, ADD_BUTTON)
+    handler = _attr(window, 'click_pushButton_addFilter')
+    factory = _attr(window, 'add_filter_widget')
+
+    try:
+        if strategy in ('button', 'combo+button') and button is not None:
+            button.click()
+            return f'{strategy}: нажата «Добавить»'
+        if strategy in ('handler', 'combo+handler') and handler is not None:
+            handler()
+            return f'{strategy}: вызван обработчик «Добавить»'
+        if strategy == 'factory' and factory is not None:
+            try:
+                factory(FILTER_NAME)
+            except TypeError:
+                factory()
+            return f'{strategy}: вызван add_filter_widget()'
+    except Exception as exc:
+        return f'{strategy}: ошибка {type(exc).__name__}: {exc}'
+
+    return f'{strategy}: способ недоступен'
+
+
+def set_filter_value(filter_widget, text: str) -> bool:
+    line_edit = _attr(filter_widget, 'line_edit')
+    if line_edit is not None:
+        try:
+            line_edit.setText(text)
+            return True
+        except Exception:
+            return False
+
+    multi = _attr(filter_widget, 'multi_input')
+    if multi is not None:
+        try:
+            multi.clean_items()
+            multi.add_item({'value': text, 'text': text})
+            return True
+        except Exception:
+            return False
+    return False
+
+
+def kick_count_update(window, filter_widget):
+    """Просит приложение пересчитать счётчик (запасной режим)."""
+    signal = _attr(filter_widget, 'change_signal')
+    if signal is not None:
+        try:
+            signal.emit()
+        except Exception:
+            pass
+
+    count = _attr(window, 'update_count')
+    if count is None:
+        return
+    for args in ((), (None,)):
+        try:
+            count(*args)
+            return
+        except TypeError:
+            continue
+        except Exception:
+            return
+
+
+def read_result_count(window):
+    label = _attr(window, RESULT_LABEL)
+    if label is None:
+        return None
+    try:
+        return label.text()
+    except Exception:
+        return None
+
+
+def set_save_dir(window, path: str) -> bool:
+    ok = False
+    try:
+        window.save_dir = path
+        ok = True
+    except Exception:
+        pass
+
+    label = _attr(window, SAVE_DIR_LABEL)
+    if label is not None:
+        try:
+            label.setText(path)
+            ok = True
+        except Exception:
+            pass
+
+    try:
+        window.update_status_start_button()
+    except Exception:
+        pass
+    return ok
+
+
+def ensure_save_file_checked(window) -> bool:
+    checkbox = _attr(window, SAVE_FILE_CHECKBOX)
+    if checkbox is None:
+        return False
+    try:
+        if not checkbox.isChecked():
+            checkbox.setChecked(True)
+        return bool(checkbox.isChecked())
+    except Exception:
+        return False
+
+
+def is_busy(window) -> bool:
+    try:
+        if _attr(window, 'in_process', 0):
+            return True
+    except Exception:
+        pass
+    thread = _attr(window, 'work_thread')
+    if thread is not None:
+        try:
+            return bool(thread.isRunning())
+        except Exception:
+            return False
+    return False
+
+
+def is_start_enabled(window) -> bool:
+    button = _attr(window, START_BUTTON)
+    if button is None:
+        return False
+    try:
+        return bool(button.isEnabled())
+    except Exception:
+        return False
+
+
+def progress_value(window) -> int:
+    bar = _attr(window, PROGRESS_BAR)
+    try:
+        return int(bar.value())
+    except Exception:
+        return 0
+
+
+def close_stray_dialogs():
+    try:
+        for widget in QtWidgets.QApplication.topLevelWidgets():
+            if widget.isVisible() and widget.__class__.__name__ in ('AlertForm', 'QMessageBox'):
+                widget.close()
+    except Exception:
+        pass
+
+
+# ============================ ОРКЕСТРАТОР ===================================
+
+class AutoExportRunner(QtCore.QObject):
+    """
+    Пошаговый автомат на QTimer: всё в главном потоке Qt, кроме счёта,
+    который выполняется в CountWorker.
+    """
+
+    def __init__(self, window, keywords, root_dir, report_path, log_path,
+                 dry_run=False, limit=None, count_mode='api'):
+        super().__init__()
+        self.window = window
+        self.keywords = keywords
+        self.root_dir = root_dir
+        self.report_path = report_path
+        self.log_path = log_path
+        self.dry_run = dry_run
+        self.limit = limit
+        self.count_mode = count_mode
+
+        self.results = []
+        self.used_folders = set()
+        self.phase = 'PREPARE'
+        self.index = 0
+        self.attempt = 0
+        self.words = []
+        self.current = ''
+        self.folder = ''
+        self.phrase = ''
+        self.count = None
+
+        self.filter_widget = None
+        self.add_attempts = 0
+        self.t_add = 0.0
+        self.t_prepare = time.monotonic()
+        self.manual_hint = False
+        self.resume_phase = 'NEXT'
+        self.retry_guard = 0
+
+        self.api_failures = 0
+        self.api_retry = 0
+        self.api_deadline = 0.0
+        self.count_seq = 0
+        self.count_worker = None
+
+        self.text_before = ''
+        self.last_text = ''
+        self.stable = 0
+        self.changed = False
+        self.t_phase = time.monotonic()
+        self.t_deadline = 0.0
+
+        self.busy_seen = False
+        self.download_started = 0.0
+        self.t_ready_deadline = 0.0
+        self.finished = False
+
+        self.timer = QtCore.QTimer(self)
+        self.timer.setInterval(COUNT_POLL_MS)
+        self.timer.timeout.connect(self._tick)
+
+        self._log_fh = None
+
+    # ------------------------- сервис -------------------------
+
+    def log(self, message: str):
+        line = f'[{time.strftime("%H:%M:%S")}] {message}'
+        print(line, flush=True)
+        if self._log_fh is not None:
+            try:
+                self._log_fh.write(line + '\n')
+                self._log_fh.flush()
+            except Exception:
+                pass
+
+    def start(self):
+        try:
+            self._log_fh = open(self.log_path, 'w', encoding='utf-8')
+        except Exception:
+            self._log_fh = None
+
+        self.log(f'Ключевых слов: {len(self.keywords)}, корень: {self.root_dir}')
+        self.log(f'Режим подсчёта: {"API" if self.count_mode == "api" else "интерфейс"}')
+        if self.dry_run:
+            self.log('РЕЖИМ DRY-RUN: только подсчёт результатов, без выгрузки')
+
+        if not self.dry_run:
+            if ensure_save_file_checked(self.window):
+                self.log('Галочка «Сохранить документы» включена')
+            else:
+                self.log('ВНИМАНИЕ: не удалось поставить галочку «Сохранить документы»')
+
+        self.t_prepare = time.monotonic()
+        self._enter('PREPARE')
+        self.timer.start()
+
+    def stop(self):
+        self.timer.stop()
+        self._write_report()
+        if self._log_fh is not None:
+            try:
+                self._log_fh.close()
+            except Exception:
+                pass
+            self._log_fh = None
+
+    def _enter(self, phase: str):
+        self.phase = phase
+        self.t_phase = time.monotonic()
+
+    def _tick(self):
+        try:
+            handler = getattr(self, '_do_' + self.phase.lower())
+            handler()
+        except Exception:
+            self.log('ИСКЛЮЧЕНИЕ:\n' + traceback.format_exc())
+            self._finish()
+
+    # --- подготовка фильтра ---
+
+    def _do_prepare(self):
+        widget = find_summary_filter(self.window)
+        if widget is not None:
+            self.filter_widget = widget
+            self.log(f'Фильтр «{FILTER_NAME}» найден')
+            phase = self.resume_phase
+            self.resume_phase = 'NEXT'
+            self._enter(phase)
+            return
+
+        elapsed = time.monotonic() - self.t_prepare
+        if elapsed > FILTER_AUTO_S + FILTER_MANUAL_S:
+            self.log(f'НЕ НАЙДЕН фильтр «{FILTER_NAME}». Проверьте список фильтров.')
+            self._finish()
+            return
+
+        if elapsed <= FILTER_AUTO_S:
+            if time.monotonic() - self.t_add >= ADD_RETRY_S:
+                self.t_add = time.monotonic()
+                result = add_summary_filter_once(self.window, self.add_attempts)
+                self.add_attempts += 1
+                self.log(f'  добавляю фильтр ({self.add_attempts}): {result}')
+            return
+
+        if not self.manual_hint:
+            self.manual_hint = True
+            self.log('=' * 60)
+            self.log(f'Не удалось добавить фильтр «{FILTER_NAME}» автоматически.')
+            self.log('Добавьте его вручную: выберите его в списке и нажмите «Добавить».')
+            self.log('Скрипт продолжит работу сам, как только фильтр появится.')
+            self.log('=' * 60)
+
+    # --- переход к следующему слову ---
+
+    def _do_next(self):
+        if self.limit and self.index >= self.limit:
+            self.log(f'Достигнут лимит --limit {self.limit}')
+            self._finish()
+            return
+        if self.index >= len(self.keywords):
+            self._finish()
+            return
+
+        self.current = self.keywords[self.index]
+        self.words = self.current.split()
+        self.attempt = 0
+        self.api_retry = 0
+        self.retry_guard = 0
+        self.count = None
+        self.index += 1
+        self.log(f'--- [{self.index}/{len(self.keywords)}] {self.current}')
+
+        if not self.words:
+            self._record('пусто', None, self.current)
+            return
+
+        if self.dry_run:
+            self.folder = ''
+        else:
+            self.folder = allocate_folder(self.root_dir, self.current, self.used_folders)
+            try:
+                os.makedirs(self.folder, exist_ok=True)
+            except Exception as exc:
+                self.log(f'  не удалось создать папку {self.folder}: {exc}')
+                self._record('ошибка папки', None, self.current)
+                return
+
+        self._enter('COUNT')
+
+    # --- получение числа результатов ---
+
+    def _do_count(self):
+        self.phrase = ' '.join(self.words[self.attempt:])
+        if self.attempt:
+            self.log(f'  попытка {self.attempt + 1}: «{self.phrase}»')
+        else:
+            self.log(f'  запрос: «{self.phrase}»')
+
+        if self.count_mode == 'api':
+            self._start_api_count()
+        else:
+            self._start_ui_count()
+
+    def _start_api_count(self):
+        self.count = None
+        self.api_deadline = time.monotonic() + COUNT_TIMEOUT_S
+        self.count_seq += 1
+        seq = self.count_seq
+        self._enter('WAIT_COUNT')
+
+        try:
+            worker = CountWorker(count_param(self.phrase), self)
+        except Exception as exc:
+            self.log(f'  счётчик API недоступен ({exc}) -> считаю через интерфейс')
+            self.count_mode = 'ui'
+            self._start_ui_count()
+            return
+
+        worker.done.connect(lambda value, s=seq: self._on_count_ready(value, s))
+        worker.failed.connect(lambda message, s=seq: self._on_count_failed(message, s))
+
+        self.count_worker = worker
+        worker.start()
+
+    def _on_count_ready(self, value, seq):
+        if seq != self.count_seq or self.phase != 'WAIT_COUNT':
+            return
+        self.count = value
+        self._enter('DECIDE')
+
+    def _on_count_failed(self, message, seq):
+        if seq != self.count_seq or self.phase != 'WAIT_COUNT':
+            return
+        self.log(f'  счёт не удался: {message}')
+        self.api_failures += 1
+        self.api_retry += 1
+
+        if self.api_retry <= 2:
+            self._enter('COUNT')
+            return
+
+        if self.api_failures >= 3:
+            self.count_mode = 'ui'
+            self.log('  переключаюсь на подсчёт через интерфейс (много ошибок API)')
+            self._enter('COUNT')
+            return
+
+        self.count = None
+        self._enter('DECIDE')
+
+    def _start_ui_count(self):
+        if self.filter_widget is None:
+            self.filter_widget = find_summary_filter(self.window)
+
+        if self.filter_widget is None or not set_filter_value(self.filter_widget, self.phrase):
+            self.retry_guard += 1
+            if self.retry_guard > 3:
+                self.log('  фильтр так и не удалось заполнить')
+                self._record('ошибка фильтра', None, self.phrase)
+                self._enter('NEXT')
+                return
+            self.resume_phase = 'COUNT'
+            self.t_prepare = time.monotonic() - FILTER_AUTO_S + 6
+            self._enter('PREPARE')
+            return
+
+        kick_count_update(self.window, self.filter_widget)
+        self.text_before = read_result_count(self.window) or ''
+        self.last_text = self.text_before
+        self.stable = 0
+        self.changed = False
+        self.t_deadline = time.monotonic() + COUNT_TIMEOUT_S
+        self._enter('WAIT_COUNT')
+
+    def _do_wait_count(self):
+        if self.count_mode == 'api':
+            if time.monotonic() > self.api_deadline:
+                self.log('  таймаут подсчёта')
+                self.count = None
+                self._enter('DECIDE')
+            return
+
+        text = read_result_count(self.window) or ''
+        if text != self.last_text:
+            self.last_text = text
+            self.stable = 0
+            self.changed = True
+        else:
+            self.stable += 1
+
+        need = COUNT_SETTLE_TICKS if self.changed else COUNT_SETTLE_UNCHANGED_TICKS
+        enough_time = (time.monotonic() - self.t_phase) > 0.5
+        timed_out = time.monotonic() > self.t_deadline
+
+        if (self.stable >= need and enough_time) or timed_out:
+            self.count = parse_count(text)
+            if timed_out and self.count is None:
+                self.log('  таймаут ожидания «Результатов поиска»')
+            self._enter('DECIDE')
+
+    # --- решение ---
+
+    def _do_decide(self):
+        count = self.count
+
+        if count is None:
+            self.log('  не удалось получить число результатов')
+            self._record('неизвестно', None, self.phrase)
+            self._enter('NEXT')
+            return
+
+        self.log(f'  результатов: {count}')
+
+        if count == 0:
+            if self.attempt + 1 < len(self.words):
+                self.attempt += 1
+                self._enter('COUNT')
+            else:
+                self.log('  все варианты дали 0 — пропуск')
+                self._record('пропуск: 0 результатов', 0, self.phrase)
+                self._enter('NEXT')
+            return
+
+        if count > MAX_ACCEPTABLE:
+            self.log(f'  больше {MAX_ACCEPTABLE} — пропуск')
+            self._record(f'пропуск: {count} результатов', count, self.phrase)
+            self._enter('NEXT')
+            return
+
+        if self.dry_run:
+            self.log('  dry-run: сюда бы грузили')
+            self._record('would_download', count, self.phrase)
+            self._enter('NEXT')
+            return
+
+        self._enter('SET_DIR')
+
+    # --- выгрузка ---
+
+    def _do_set_dir(self):
+        if self.filter_widget is None:
+            self.filter_widget = find_summary_filter(self.window)
+
+        if self.filter_widget is None or not set_filter_value(self.filter_widget, self.phrase):
+            self.retry_guard += 1
+            if self.retry_guard > 3:
+                self.log('  фильтр недоступен для записи')
+                self._record('ошибка фильтра', self.count, self.phrase)
+                self._enter('NEXT')
+                return
+            self.resume_phase = 'SET_DIR'
+            self.t_prepare = time.monotonic() - FILTER_AUTO_S + 6
+            self._enter('PREPARE')
+            return
+
+        if not set_save_dir(self.window, self.folder):
+            self.log('  не удалось указать папку сохранения')
+            self._record('ошибка папки', self.count, self.phrase)
+            self._enter('NEXT')
+            return
+
+        self.t_ready_deadline = time.monotonic() + READY_TIMEOUT_S
+        self._enter('WAIT_READY')
+
+    def _do_wait_ready(self):
+        if is_busy(self.window):
+            if time.monotonic() > self.t_ready_deadline:
+                self.log('  предыдущая обработка не завершилась — ждём дальше')
+                self.t_ready_deadline = time.monotonic() + READY_TIMEOUT_S
+            return
+
+        if is_start_enabled(self.window):
+            self._enter('START')
+            return
+
+        if time.monotonic() > self.t_ready_deadline:
+            self.log('  кнопка ▶ не активировалась — пробую всё равно')
+            self._enter('START')
+
+    def _do_start(self):
+        button = _attr(self.window, START_BUTTON)
+        if button is None:
+            self._record('нет кнопки запуска', self.count, self.phrase)
+            self._enter('NEXT')
+            return
+
+        try:
+            button.click()
+        except Exception:
+            self.log('  клик по кнопке запуска не удался')
+            self._record('ошибка запуска', self.count, self.phrase)
+            self._enter('NEXT')
+            return
+
+        self.busy_seen = False
+        self.download_started = time.monotonic()
+        self.log(f'  запуск выгрузки в {basename(self.folder)}')
+        self._enter('WAIT_DOWNLOAD')
+
+    def _do_wait_download(self):
+        busy = is_busy(self.window)
+        elapsed = time.monotonic() - self.download_started
+
+        if busy:
+            self.busy_seen = True
+            if elapsed > DOWNLOAD_TIMEOUT_S:
+                self.log('  таймаут выгрузки — останавливаю')
+                try:
+                    _attr(self.window, STOP_BUTTON).click()
+                except Exception:
+                    pass
+                self._record('таймаут выгрузки', self.count, self.phrase)
+                self._enter('NEXT')
+            return
+
+        if self.busy_seen:
+            self.log(f'  готово (прогресс {progress_value(self.window)}%)')
+            self._record('выгружено', self.count, self.phrase)
+            self._enter('NEXT')
+            return
+
+        if elapsed > START_DETECT_S:
+            close_stray_dialogs()
+            self.log('  выгрузка не началась (проверьте путь и галочки)')
+            self._record('не запустилось', self.count, self.phrase)
+            self._enter('NEXT')
+
+    # --- финал ---
+
+    def _finish(self):
+        if self.finished:
+            return
+        self.finished = True
+
+        self._stop_worker()
+        self._write_report()
+        ok = sum(1 for r in self.results if r['status'] == 'выгружено')
+        skip = sum(1 for r in self.results if r['status'].startswith('пропуск'))
+        err = len(self.results) - ok - skip
+        self.log('=' * 60)
+        self.log(f'Итог: выгружено {ok}, пропущено {skip}, прочее/ошибки {err}')
+        self.log(f'Отчёт: {self.report_path}')
+        self.stop()
+        try:
+            app = QtWidgets.QApplication.instance()
+            if app is not None:
+                app.quit()
+        except Exception:
+            pass
+
+    # --- отчёт ---
+
+    def _stop_worker(self):
+        worker = self.count_worker
+        if worker is None:
+            return
+        try:
+            if worker.isRunning():
+                worker.wait(3000)
+        except Exception:
+            pass
+
+    def _record(self, status, count, phrase):
+        self.results.append({
+            'name': self.current,
+            'phrase': phrase,
+            'count': '' if count is None else count,
+            'status': status,
+            'folder': self.folder,
+        })
+        self._write_report()
+
+    def _write_report(self):
+        try:
+            with open(self.report_path, 'w', encoding='utf-8-sig', newline='') as fh:
+                writer = csv.writer(fh, delimiter=';')
+                writer.writerow(['Название', 'Поисковая фраза', 'Результатов', 'Статус', 'Папка'])
+                for row in self.results:
+                    writer.writerow([row['name'], row['phrase'], row['count'],
+                                     row['status'], row['folder']])
+        except Exception:
+            pass
+
+
+# ============================== ЗАПУСК ======================================
+
+def boot_gui(app):
+    """Поднимает приложение так же, как src/run_point/sberdocs_gui.py."""
+    from src.logger import Logger
+    from src.secure_source.view.prestart.prestart_form import PrestartForm
+
+    logger = Logger().get_logging()
+    logger.info('start sberdocs auto export')
+
+    prestart = PrestartForm()
+    prestart.show()
+    QtCore.QTimer.singleShot(1000, prestart.validate)
+    return app
+
+
+def parse_args(argv=None):
+    parser = argparse.ArgumentParser(
+        description='Пакетная выгрузка документов SberDocs по списку из Excel')
+    parser.add_argument('--xlsx', required=True, help='файл со списком (первый столбец)')
+    parser.add_argument('--root', required=True, help='корневая папка для выгрузки')
+    parser.add_argument('--header', action='store_true', help='первая строка — заголовок')
+    parser.add_argument('--dry-run', action='store_true',
+                        help='только посчитать результаты, ничего не качать')
+    parser.add_argument('--limit', type=int, default=None, help='обработать только N слов')
+    parser.add_argument('--out', default=None, help='папка для отчёта и лога')
+    parser.add_argument('--ui-count', action='store_true',
+                        help='считать результаты через интерфейс, а не через API')
+    return parser.parse_args(argv)
+
+
+def main(argv=None) -> int:
+    args = parse_args(argv)
+
+    if not exists(args.xlsx):
+        print(f'Нет файла: {args.xlsx}')
+        return 2
+
+    keywords = read_keywords(args.xlsx, has_header=args.header)
+    if not keywords:
+        print('В первом столбце не найдено ни одного названия.')
+        return 2
+
+    root = abspath(args.root)
+    if not args.dry_run:
+        os.makedirs(root, exist_ok=True)
+
+    out_dir = abspath(args.out) if args.out else root
+    os.makedirs(out_dir, exist_ok=True)
+    stamp = time.strftime('%Y%m%d_%H%M%S')
+    report_path = join(out_dir, f'auto_export_report_{stamp}.csv')
+    log_path = join(out_dir, f'auto_export_log_{stamp}.txt')
+
+    if hasattr(QtCore.Qt, 'AA_EnableHighDpiScaling'):
+        QtWidgets.QApplication.setAttribute(QtCore.Qt.AA_EnableHighDpiScaling, True)
+    app = QtWidgets.QApplication.instance() or QtWidgets.QApplication(sys.argv)
+
+    count_mode = 'ui' if args.ui_count else 'api'
+    holder = {'runner': None}
+
+    def on_ready():
+        window = find_main_window()
+        if window is None:
+            return False
+        try:
+            window.show()
+        except Exception:
+            pass
+        holder['runner'] = AutoExportRunner(
+            window, keywords, root, report_path, log_path,
+            dry_run=args.dry_run, limit=args.limit, count_mode=count_mode)
+        QtCore.QTimer.singleShot(800, holder['runner'].start)
+        return True
+
+    waiter = QtCore.QTimer()
+    waiter.setInterval(500)
+    state = {'deadline': time.monotonic() + 30 * 60}
+
+    def poll():
+        if on_ready():
+            waiter.stop()
+            return
+        if time.monotonic() > state['deadline']:
+            waiter.stop()
+            print('Окно MainWindow не появилось за 30 минут — выход.')
+            app.quit()
+
+    waiter.timeout.connect(poll)
+    waiter.start()
+
+    boot_gui(app)
+    try:
+        code = app.exec()
+    except KeyboardInterrupt:
+        code = 0
+    runner = holder['runner']
+    if runner is not None:
+        runner.stop()
+    return code
+
+
+if __name__ == '__main__':
+    sys.exit(main())
