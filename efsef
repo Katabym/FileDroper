@@ -1,24 +1,31 @@
 # -*- coding: utf-8 -*-
 """
-sberdocs_auto_export.py  (v2)
+sberdocs_auto_export.py  (v4)
 =============================
 
 Пакетная выгрузка документов SberDocs по списку ключевых слов из Excel.
 
-Что нового в v2
+Что нового в v4
 ---------------
+1. Конец загрузки определяется по кнопке ▶: пока она неактивна — приложение
+   работает. Раньше скрипт не видел, что выгрузка идёт, запускал следующее
+   название поверх текущего и всё валилось в одну папку.
+2. Если приложение проигнорировало выбранную папку и писало в свой «downloads»,
+   результат переносится в папку названия автоматически (сравнение снимков
+   до и после: новые или обновившиеся файлы). Пустые подпапки подчищаются.
+3. После каждой выгрузки в лог пишется, сколько файлов реально оказалось в
+   папке названия.
+
+Что было раньше (v2)
+--------------------
 1. Число результатов берётся напрямую у клиента: SberDocs().get_count_result(
    {'objectType': 'DOCUMENT', 'summary': '<фраза>'}). Это тот же вызов, который
    приложение пишет в свой лог («get_count_result, result: ..., param: ...»),
    поэтому не нужно ждать, пока обновится надпись «Результаты поиска».
-   Подсчёт идёт в отдельном потоке и не подвешивает окно.
-2. Поиск фильтра «Краткое содержание» больше не зависит от имени контейнера:
+2. Поиск фильтра «Краткое содержание» не зависит от имени контейнера:
    перебираем все виджеты приложения и ищем по filter_name / sys_name='summary'.
 3. Фильтр добавляется той же кнопкой «Добавить», что и руками, несколькими
-   способами по очереди. Если за минуту не вышло — скрипт пишет в лог просьбу
-   добавить фильтр вручную и ждёт до 10 минут, не падая.
-4. Перед нажатием ▶ ждём, пока кнопка станет активной (приложение включает её
-   после пересчёта).
+   способами по очереди; в крайнем случае ждём, пока добавят вручную.
 
 Логика отбора (как в задаче)
 ----------------------------
@@ -47,8 +54,9 @@ import os
 import re
 import sys
 import time
+import shutil
 import traceback
-from os.path import abspath, basename, dirname, exists, join, splitext
+from os.path import abspath, basename, dirname, exists, join, relpath, splitext
 
 # --- как в остальных run_point-скриптах проекта -----------------------------
 PROJECT_DIR = abspath(dirname(__file__))
@@ -75,9 +83,10 @@ ADD_RETRY_S = 2.0                    # пауза между попытками 
 FILTER_AUTO_S = 60                   # сколько пробуем добавить сами
 FILTER_MANUAL_S = 600                # сколько ждём, пока добавят вручную
 
-READY_TIMEOUT_S = 30                 # ожидание активности кнопки ▶
-START_DETECT_S = 20                  # сколько ждём, что обработка началась
-DOWNLOAD_TIMEOUT_S = 3 * 60 * 60     # предохранитель на одну папку
+READY_TIMEOUT_S = 180                # ожидание активности кнопки ▶
+START_DETECT_S = 180                 # сколько ждём, что обработка началась
+DOWNLOAD_TIMEOUT_S = 30 * 60         # предохранитель на одно название
+COLLECT_DELAY_S = 2.5                # пауза после окончания перед переносом файлов
 
 SAVE_FILE_CHECKBOX = 'checkBox_saveFile'
 RESULT_LABEL = 'label_result_count'
@@ -551,21 +560,6 @@ def ensure_save_file_checked(window) -> bool:
         return False
 
 
-def is_busy(window) -> bool:
-    try:
-        if _attr(window, 'in_process', 0):
-            return True
-    except Exception:
-        pass
-    thread = _attr(window, 'work_thread')
-    if thread is not None:
-        try:
-            return bool(thread.isRunning())
-        except Exception:
-            return False
-    return False
-
-
 def is_start_enabled(window) -> bool:
     button = _attr(window, START_BUTTON)
     if button is None:
@@ -574,6 +568,40 @@ def is_start_enabled(window) -> bool:
         return bool(button.isEnabled())
     except Exception:
         return False
+
+
+def is_busy(window) -> bool:
+    """
+    Идёт ли сейчас сохранение.
+
+    Приложение на время работы блокирует интерфейс (см. block_interface),
+    поэтому кроме in_process/work_thread смотрим ещё и на кнопку ▶: пока она
+    неактивна — обработка идёт. Именно этого не хватало раньше: скрипт считал
+    приложение свободным и запускал следующее название поверх идущего.
+    """
+    try:
+        if _attr(window, 'in_process', 0):
+            return True
+    except Exception:
+        pass
+
+    thread = _attr(window, 'work_thread')
+    if thread is not None:
+        try:
+            if thread.isRunning():
+                return True
+        except Exception:
+            pass
+
+    button = _attr(window, START_BUTTON)
+    if button is not None:
+        try:
+            if not button.isEnabled():
+                return True
+        except Exception:
+            pass
+
+    return False
 
 
 def progress_value(window) -> int:
@@ -605,6 +633,77 @@ def close_stray_dialogs():
 
 
 # ============================ ОРКЕСТРАТОР ===================================
+
+def snapshot_dir(root: str) -> dict:
+    """Снимок файлов папки: относительный путь -> (размер, время изменения)."""
+    items = {}
+    if not root or not exists(root):
+        return items
+    try:
+        for dirpath, _dirnames, filenames in os.walk(root):
+            for name in filenames:
+                full = join(dirpath, name)
+                try:
+                    stat = os.stat(full)
+                    items[relpath(full, root)] = (stat.st_size, stat.st_mtime)
+                except OSError:
+                    items[relpath(full, root)] = (-1, -1.0)
+    except Exception:
+        pass
+    return items
+
+
+def move_new_files(source: str, target: str, before: dict, log=print) -> int:
+    """
+    Переносит в target файлы, появившиеся или обновившиеся в source после
+    снимка before.
+
+    Нужен на случай, когда приложение игнорирует выбранную папку и пишет в свой
+    «downloads»: результат всё равно окажется в папке нужного названия.
+    """
+    if not source or not target:
+        return 0
+
+    after = snapshot_dir(source)
+    new_files = [rel for rel, meta in after.items() if before.get(rel) != meta]
+    if not new_files:
+        return 0
+
+    moved = 0
+    for rel in new_files:
+        src = join(source, rel)
+        dst = join(target, rel)
+        try:
+            parent = dirname(dst)
+            if parent:
+                os.makedirs(parent, exist_ok=True)
+            if exists(dst):
+                try:
+                    os.remove(dst)
+                except OSError:
+                    pass
+            shutil.move(src, dst)
+            moved += 1
+        except Exception as exc:
+            log(f'  не удалось перенести {rel}: {type(exc).__name__}: {exc}')
+    return moved
+
+
+def remove_empty_dirs(root: str):
+    """Убирает опустевшие подпапки, чтобы не копился мусор."""
+    if not root or not exists(root):
+        return
+    try:
+        for dirpath, _dirnames, _filenames in os.walk(root, topdown=False):
+            if dirpath == root:
+                continue
+            try:
+                os.rmdir(dirpath)      # сработает только если папка пуста
+            except OSError:
+                pass
+    except Exception:
+        pass
+
 
 class AutoExportRunner(QtCore.QObject):
     """
@@ -661,6 +760,12 @@ class AutoExportRunner(QtCore.QObject):
         self.t_ready_deadline = 0.0
         self.finished = False
 
+        # папка по умолчанию, куда приложение пишет, если игнорирует выбор
+        self.default_dir = ''
+        self.before_snapshot = {}
+        self.collect_started = 0.0
+        self.busy_ticks = 0
+
         self.timer = QtCore.QTimer(self)
         self.timer.setInterval(COUNT_POLL_MS)
         self.timer.timeout.connect(self._tick)
@@ -687,6 +792,13 @@ class AutoExportRunner(QtCore.QObject):
 
         self.log(f'Ключевых слов: {len(self.keywords)}, корень: {self.root_dir}')
         self.log(f'Режим подсчёта: {"API" if self.count_mode == "api" else "интерфейс"}')
+
+        # запоминаем папку приложения по умолчанию ДО того, как что-то менять
+        original = _attr(self.window, 'save_dir')
+        if not isinstance(original, str) or not original:
+            original = abspath('downloads')
+        self.default_dir = abspath(original)
+        self.log(f'Папка приложения по умолчанию: {self.default_dir}')
         if self.dry_run:
             self.log('РЕЖИМ DRY-RUN: только подсчёт результатов, без выгрузки')
 
@@ -969,19 +1081,16 @@ class AutoExportRunner(QtCore.QObject):
         self._enter('WAIT_READY')
 
     def _do_wait_ready(self):
-        if is_busy(self.window):
-            if time.monotonic() > self.t_ready_deadline:
-                self.log('  предыдущая обработка не завершилась — ждём дальше')
-                self.t_ready_deadline = time.monotonic() + READY_TIMEOUT_S
-            return
-
+        # кнопка ▶ активна только когда приложение свободно
         if is_start_enabled(self.window):
             self._enter('START')
             return
 
         if time.monotonic() > self.t_ready_deadline:
-            self.log('  кнопка ▶ не активировалась — пробую всё равно')
-            self._enter('START')
+            # не жмём вслепую по неактивной кнопке — это ничего не делает
+            self.log('  кнопка ▶ так и не активировалась — пропускаю название')
+            self._record('кнопка ▶ не активна', self.count, self.phrase)
+            self._enter('NEXT')
 
     def _do_start(self):
         button = _attr(self.window, START_BUTTON)
@@ -989,6 +1098,13 @@ class AutoExportRunner(QtCore.QObject):
             self._record('нет кнопки запуска', self.count, self.phrase)
             self._enter('NEXT')
             return
+
+        if not is_start_enabled(self.window):
+            # пока не активна — возвращаемся ждать, а не кликаем вхолостую
+            self._enter('WAIT_READY')
+            return
+
+        self.before_snapshot = snapshot_dir(self.default_dir)
 
         try:
             button.click()
@@ -999,6 +1115,7 @@ class AutoExportRunner(QtCore.QObject):
             return
 
         self.busy_seen = False
+        self.busy_ticks = 0
         self.download_started = time.monotonic()
         self.log(f'  запуск выгрузки в {basename(self.folder)}')
         self._enter('WAIT_DOWNLOAD')
@@ -1009,26 +1126,19 @@ class AutoExportRunner(QtCore.QObject):
 
         if busy:
             self.busy_seen = True
+            self.busy_ticks += 1
             if elapsed > DOWNLOAD_TIMEOUT_S:
                 self.log('  таймаут выгрузки — останавливаю')
                 try:
                     _attr(self.window, STOP_BUTTON).click()
                 except Exception:
                     pass
-                self._record('таймаут выгрузки', self.count, self.phrase)
-                self._enter('NEXT')
+                self._enter('COLLECT')
             return
 
         if self.busy_seen:
-            files = count_files(self.folder)
-            self.log(f'  готово (прогресс {progress_value(self.window)}%), '
-                     f'файлов в папке: {files}')
-            if files == 0:
-                self.log('  ВНИМАНИЕ: папка пуста — похоже, сохранение ушло в другую папку')
-                self._record('выгружено, но папка пуста', self.count, self.phrase)
-            else:
-                self._record('выгружено', self.count, self.phrase)
-            self._enter('NEXT')
+            # работа шла и закончилась — забираем результат
+            self._enter('COLLECT')
             return
 
         if elapsed > START_DETECT_S:
@@ -1036,6 +1146,27 @@ class AutoExportRunner(QtCore.QObject):
             self.log('  выгрузка не началась (проверьте путь и галочки)')
             self._record('не запустилось', self.count, self.phrase)
             self._enter('NEXT')
+
+    def _do_collect(self):
+        """Ждём пару секунд и переносим появившиеся файлы в нужную папку."""
+        if time.monotonic() - self.t_phase < COLLECT_DELAY_S:
+            return
+
+        moved = move_new_files(self.default_dir, self.folder,
+                               self.before_snapshot, log=self.log)
+        if moved:
+            self.log(f'  перенесено из папки приложения: {moved} файл(ов)')
+            remove_empty_dirs(self.default_dir)
+
+        files = count_files(self.folder)
+        self.log(f'  готово (прогресс {progress_value(self.window)}%), '
+                 f'файлов в папке: {files}')
+        if files == 0:
+            self.log('  ВНИМАНИЕ: папка пуста — сохранение ушло в другую папку')
+            self._record('выгружено, но папка пуста', self.count, self.phrase)
+        else:
+            self._record('выгружено', self.count, self.phrase)
+        self._enter('NEXT')
 
     # --- финал ---
 
@@ -1046,11 +1177,13 @@ class AutoExportRunner(QtCore.QObject):
 
         self._stop_worker()
         self._write_report()
-        ok = sum(1 for r in self.results if r['status'].startswith('выгружено'))
+        ok = sum(1 for r in self.results if r['status'] == 'выгружено')
         skip = sum(1 for r in self.results if r['status'].startswith('пропуск'))
-        err = len(self.results) - ok - skip
+        warn = sum(1 for r in self.results if r['status'] == 'выгружено, но папка пуста')
+        err = len(self.results) - ok - skip - warn
         self.log('=' * 60)
-        self.log(f'Итог: выгружено {ok}, пропущено {skip}, прочее/ошибки {err}')
+        self.log(f'Итог: выгружено {ok}, пропущено {skip}, '
+                 f'пустых папок {warn}, прочее/ошибки {err}')
         self.log(f'Отчёт: {self.report_path}')
         self.stop()
         try:
